@@ -22,8 +22,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 YT_API_KEY = os.getenv("YT_API_KEY", "").strip()
 WORKER_API = "https://mp3.aaryansah954.workers.dev/?url="
 
-MAX_DURATION_SECONDS = 30 * 60  # Max 30 minutes (1800s)
-SONGS_PER_PAGE = 10            # Page 1 = 10 songs, Page 2 = 10 songs
+MAX_DURATION_SECONDS = 30 * 60   # Max 30 minutes (1800s)
+MIN_SONG_SECONDS = 75            # Filter out 5s-60s YouTube Shorts/clips
+MAX_IDEAL_SONG_SECONDS = 12 * 60 # Normal songs are usually under 12 mins
+SONGS_PER_PAGE = 10              # Page 1 = 10 songs, Page 2 = 10 songs
 
 MUSIC_LABELS = [
     "t-series", "tseries", "sony music", "zeemusiccompany", "zee music",
@@ -36,11 +38,14 @@ MUSIC_LABELS = [
     "desi melodies", "jjust music", "vyrl", "dmf", "hitz music", "kaka",
 ]
 
-MOVIE_BLOCK_KEYWORDS = [
+BLOCKED_KEYWORDS = [
     "full movie", "hindi movie", "full hd movie", "movie hd", "south movie",
-    "dubbed movie", "4k movie", "camrip", "web-dl", "bluray", "part 1",
-    "part 2", "complete film", "full film", "1 hour", "2 hours", "3 hours",
-    "nonstop", "non-stop", "jukebox", "mashup", "megamix", "compilation",
+    "dubbed movie", "4k movie", "movie explained", "explained in", "trailer",
+    "teaser", "analysis", "review", "reaction", "podcast", "interview",
+    "camrip", "web-dl", "bluray", "part 1", "part 2", "complete film",
+    "full film", "1 hour", "2 hours", "3 hours", "nonstop", "non-stop",
+    "jukebox", "mashup", "megamix", "compilation", "shorts", "#shorts",
+    "#trend", "#trending", "ranking", "best of", "moments", "transition",
 ]
 
 logging.basicConfig(
@@ -49,10 +54,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Caches
+# Caches & shared HTTP session
 VIDEO_CACHE: dict[str, dict] = {}
 TRENDING_CACHE: list[dict] = []
-MAX_CACHE_SIZE = 1000
+MAX_CACHE_SIZE = 1500
+HTTP_SESSION: aiohttp.ClientSession | None = None
 
 HEADERS = {
     "User-Agent": (
@@ -82,6 +88,16 @@ def start_health_server():
     server.serve_forever()
 
 
+async def get_http_session() -> aiohttp.ClientSession:
+    global HTTP_SESSION
+    if HTTP_SESSION is None or HTTP_SESSION.closed:
+        HTTP_SESSION = aiohttp.ClientSession(
+            headers=HEADERS,
+            timeout=aiohttp.ClientTimeout(total=120, connect=15),
+        )
+    return HTTP_SESSION
+
+
 # ================= HELPER FUNCTIONS =================
 def cache_video(info: dict):
     if len(VIDEO_CACHE) >= MAX_CACHE_SIZE:
@@ -103,34 +119,63 @@ def parse_iso_duration(iso_duration: str) -> tuple[str, int]:
     return f"{minutes}:{seconds:02d}", total_sec
 
 
+def extract_singer_name(title: str, channel: str) -> str:
+    """Extracts clean singer/artist name from song title or channel."""
+    clean_title = html.unescape(title).strip()
+    clean_channel = html.unescape(channel).strip()
+
+    # Common patterns like: "Song Name - Singer Name | Label" or "Song Name | Singer"
+    feat_match = re.search(r"(?:ft\.?|feat\.?|singer\s*:?|voice\s*:?)\s*([A-Za-z0-9\s,&.]+)", clean_title, re.I)
+    if feat_match:
+        singer = feat_match.group(1).split("|")[0].split("-")[0].split("(")[0].strip()
+        if 2 <= len(singer) <= 45:
+            return singer
+
+    # If title has " - ", second part often has artist/movie info
+    if " - " in clean_title:
+        parts = clean_title.split(" - ", 1)
+        after_dash = parts[1].split("|")[0].split("(")[0].strip()
+        # Check if channel is a label; if so, use artist part or channel
+        if any(lbl in clean_channel.lower() for lbl in MUSIC_LABELS):
+            return after_dash[:45] if len(after_dash) <= 45 else clean_channel
+
+    return clean_channel
+
+
 def is_music_label_channel(channel_name: str, title: str = "") -> bool:
-    """Checks if the track belongs to a recognized music label / official music channel."""
+    """Checks if track belongs to a recognized music label / official music channel."""
     ch = (channel_name or "").lower()
     t = (title or "").lower()
 
     if any(label in ch for label in MUSIC_LABELS):
         return True
-    if "official video" in t or "official audio" in t or "lyric video" in t:
+    if any(tag in t for tag in ("official video", "official audio", "lyric video", "lyrical", "audio")):
         return True
-    if "music" in ch or "records" in ch or "vevo" in ch:
+    if any(word in ch for word in ("music", "records", "vevo", "audio")):
         return True
     return False
 
 
-def is_movie_or_blocked(title: str, channel: str, duration_sec: int) -> bool:
-    """Blocks movies, long compilations, and videos over 30 minutes."""
+def is_actual_song(title: str, channel: str, duration_sec: int, strict_song_length: bool = True) -> bool:
+    """Allows only actual songs (blocks movies, shorts, memes, compilations, >30 min)."""
     if duration_sec <= 0 or duration_sec > MAX_DURATION_SECONDS:
-        return True
+        return False
 
-    combined = f"{title} {channel}".lower()
-    if any(bad in combined for bad in MOVIE_BLOCK_KEYWORDS):
-        return True
+    if strict_song_length:
+        if duration_sec < MIN_SONG_SECONDS or duration_sec > MAX_IDEAL_SONG_SECONDS:
+            return False
 
-    # Block very long videos (> 15 min) unless clearly a short/normal song
-    if duration_sec > 15 * 60:
-        return True
+    t_low = (title or "").lower()
+    ch_low = (channel or "").lower()
+    combined = f"{t_low} {ch_low}"
 
-    return False
+    # Block hashtags/shorts/non-song keywords
+    if "#" in t_low:
+        return False
+    if any(bad in combined for bad in BLOCKED_KEYWORDS):
+        return False
+
+    return True
 
 
 def label_priority_score(item: dict) -> int:
@@ -142,13 +187,13 @@ def label_priority_score(item: dict) -> int:
     if any(main_lbl in ch for main_lbl in ("t-series", "sony music", "zee music", "tips", "saregama", "yrf", "vevo")):
         score += 50
     dur = item.get("duration_sec", 0)
-    if 60 <= dur <= 480:  # Ideal song length: 1 min to 8 min
+    if 90 <= dur <= 480:
         score += 20
     return score
 
 
 def format_song_button(item: dict, max_len: int = 40) -> str:
-    """Clean button label with duration, label badge, and song title."""
+    """Clean button label with duration, badge, and song title."""
     badge = "🏷️" if item.get("is_label") else "🎵"
     clean_title = html.unescape(item["title"]).strip()
     if len(clean_title) > max_len:
@@ -156,18 +201,18 @@ def format_song_button(item: dict, max_len: int = 40) -> str:
     return f"{badge} {item['duration_str']} • {clean_title}"
 
 
-async def normalize_or_correct_query(session: aiohttp.ClientSession, raw_query: str) -> str:
-    """Uses Google Search suggestion API to fix typos/spellings automatically."""
+async def normalize_or_correct_query(raw_query: str) -> str:
+    """Auto-corrects spelling typos using YouTube/Google query suggestions."""
     cleaned = re.sub(r"\s+", " ", raw_query).strip()
+    session = await get_http_session()
     suggest_url = "https://suggestqueries.google.com/complete/search"
     params = {"client": "firefox", "ds": "yt", "q": f"{cleaned} song"}
     try:
-        async with session.get(suggest_url, params=params, timeout=8) as resp:
+        async with session.get(suggest_url, params=params, timeout=6) as resp:
             if resp.status == 200:
                 data = await resp.json(content_type=None)
                 if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list) and data[1]:
                     suggestion = str(data[1][0])
-                    # Remove trailing 'song' if user didn't type it
                     if not cleaned.lower().endswith("song") and suggestion.lower().endswith(" song"):
                         suggestion = suggestion[:-5].strip()
                     return suggestion or cleaned
@@ -176,19 +221,22 @@ async def normalize_or_correct_query(session: aiohttp.ClientSession, raw_query: 
     return cleaned
 
 
-async def _yt_search_raw(session: aiohttp.ClientSession, query: str, max_results: int = 20) -> list[dict]:
+async def _yt_search_raw(query: str, max_results: int = 25, add_song_suffix: bool = True) -> list[dict]:
     """Queries YouTube Data API v3 for music videos and fetches metadata/durations."""
+    session = await get_http_session()
+    q_text = f"{query} song" if add_song_suffix and "song" not in query.lower() else query
+
     search_url = "https://www.googleapis.com/youtube/v3/search"
     search_params = {
         "part": "snippet",
-        "q": f"{query} official song",
+        "q": q_text,
         "type": "video",
         "videoCategoryId": "10",  # Music category
         "maxResults": max_results,
         "key": YT_API_KEY,
     }
 
-    async with session.get(search_url, params=search_params, timeout=15) as resp:
+    async with session.get(search_url, params=search_params, timeout=12) as resp:
         if resp.status != 200:
             logger.error(f"YouTube Search Error ({resp.status}): {await resp.text()}")
             return []
@@ -208,7 +256,7 @@ async def _yt_search_raw(session: aiohttp.ClientSession, query: str, max_results
         "id": ",".join(video_ids),
         "key": YT_API_KEY,
     }
-    async with session.get(videos_url, params=videos_params, timeout=15) as v_resp:
+    async with session.get(videos_url, params=videos_params, timeout=12) as v_resp:
         if v_resp.status != 200:
             return []
         videos_data = await v_resp.json()
@@ -223,13 +271,15 @@ async def _yt_search_raw(session: aiohttp.ClientSession, query: str, max_results
         channel = html.unescape(snippet.get("channelTitle", "Unknown Artist"))
         dur_str, dur_sec = parse_iso_duration(content.get("duration", ""))
 
-        if is_movie_or_blocked(title, channel, dur_sec):
+        if not is_actual_song(title, channel, dur_sec, strict_song_length=True):
             continue
 
         is_label = is_music_label_channel(channel, title)
+        singer = extract_singer_name(title, channel)
         info = {
             "id": vid,
             "title": title,
+            "singer": singer,
             "channel": channel,
             "duration_str": dur_str,
             "duration_sec": dur_sec,
@@ -238,7 +288,6 @@ async def _yt_search_raw(session: aiohttp.ClientSession, query: str, max_results
         }
         parsed.append(info)
 
-    # Sort so Music Label songs appear at the top
     parsed.sort(key=label_priority_score, reverse=True)
     for item in parsed:
         cache_video(item)
@@ -247,76 +296,85 @@ async def _yt_search_raw(session: aiohttp.ClientSession, query: str, max_results
 
 
 async def search_songs(raw_query: str) -> tuple[list[dict], str]:
-    """Searches songs with automatic spelling correction & music label prioritization."""
-    async with aiohttp.ClientSession(headers=HEADERS) as session:
-        corrected_query = await normalize_or_correct_query(session, raw_query)
-        results = await _yt_search_raw(session, corrected_query, max_results=20)
+    """Searches songs with automatic spelling correction & music label priority."""
+    corrected_query = await normalize_or_correct_query(raw_query)
+    results = await _yt_search_raw(corrected_query, max_results=25, add_song_suffix=True)
 
-        # Fallback to raw query if corrected query yielded nothing
-        if not results and corrected_query.lower() != raw_query.lower():
-            results = await _yt_search_raw(session, raw_query, max_results=20)
-            used_query = raw_query
-        else:
-            used_query = corrected_query
+    if not results and corrected_query.lower() != raw_query.lower():
+        results = await _yt_search_raw(raw_query, max_results=25, add_song_suffix=True)
+        used_query = raw_query
+    else:
+        used_query = corrected_query
 
-        # Prefer music label tracks if available
-        label_tracks = [r for r in results if r.get("is_label")]
-        final_list = label_tracks if len(label_tracks) >= 3 else results
-        return final_list[:10], used_query
+    label_tracks = [r for r in results if r.get("is_label")]
+    final_list = label_tracks if len(label_tracks) >= 3 else results
+    return final_list[:10], used_query
 
 
 async def fetch_india_music_trending() -> list[dict]:
-    """Fetches YouTube India Music trending songs (<= 30 mins, no movies)."""
+    """Fetches ONLY actual songs trending in India (10 songs per page)."""
     global TRENDING_CACHE
+    session = await get_http_session()
+
     url = "https://www.googleapis.com/youtube/v3/videos"
     params = {
         "part": "snippet,contentDetails",
         "chart": "mostPopular",
         "regionCode": "IN",
         "videoCategoryId": "10",  # Music
-        "maxResults": 30,
+        "maxResults": 40,
         "key": YT_API_KEY,
     }
 
-    async with aiohttp.ClientSession(headers=HEADERS, timeout=aiohttp.ClientTimeout(total=15)) as session:
-        async with session.get(url, params=params) as resp:
-            if resp.status != 200:
-                logger.error(f"Trending API error ({resp.status}): {await resp.text()}")
-                return TRENDING_CACHE
-            data = await resp.json()
-
     songs = []
-    for v in data.get("items", []):
-        vid = v["id"]
-        snippet = v.get("snippet", {})
-        content = v.get("contentDetails", {})
+    seen_ids = set()
 
-        title = html.unescape(snippet.get("title", "Unknown Song"))
-        channel = html.unescape(snippet.get("channelTitle", "YouTube Music"))
-        dur_str, dur_sec = parse_iso_duration(content.get("duration", ""))
+    async with session.get(url, params=params, timeout=12) as resp:
+        if resp.status == 200:
+            data = await resp.json()
+            for v in data.get("items", []):
+                vid = v["id"]
+                if vid in seen_ids:
+                    continue
+                snippet = v.get("snippet", {})
+                content = v.get("contentDetails", {})
 
-        if is_movie_or_blocked(title, channel, dur_sec):
-            continue
+                title = html.unescape(snippet.get("title", "Unknown Song"))
+                channel = html.unescape(snippet.get("channelTitle", "YouTube Music"))
+                dur_str, dur_sec = parse_iso_duration(content.get("duration", ""))
 
-        info = {
-            "id": vid,
-            "title": title,
-            "channel": channel,
-            "duration_str": dur_str,
-            "duration_sec": dur_sec,
-            "is_label": is_music_label_channel(channel, title),
-            "thumb_url": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
-        }
-        songs.append(info)
-        cache_video(info)
+                if not is_actual_song(title, channel, dur_sec, strict_song_length=True):
+                    continue
+
+                seen_ids.add(vid)
+                info = {
+                    "id": vid,
+                    "title": title,
+                    "singer": extract_singer_name(title, channel),
+                    "channel": channel,
+                    "duration_str": dur_str,
+                    "duration_sec": dur_sec,
+                    "is_label": is_music_label_channel(channel, title),
+                    "thumb_url": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                }
+                songs.append(info)
+                cache_video(info)
+
+    # If chart returned fewer than 20 clean songs, top up with top India music songs
+    if len(songs) < 20:
+        extra = await _yt_search_raw("top hindi punjabi songs india", max_results=25, add_song_suffix=False)
+        for item in extra:
+            if item["id"] not in seen_ids:
+                seen_ids.add(item["id"])
+                songs.append(item)
 
     if songs:
         TRENDING_CACHE = songs
     return TRENDING_CACHE
 
 
-def build_trending_page_keyboard(songs: list[dict], page: int) -> tuple[str, InlineKeyboardMarkup]:
-    """Builds page text and buttons for 10 songs per page."""
+def build_trending_page(songs: list[dict], page: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Builds page text and buttons with 10 songs per page."""
     total_pages = max(1, (len(songs) + SONGS_PER_PAGE - 1) // SONGS_PER_PAGE)
     page = max(1, min(page, total_pages))
 
@@ -325,13 +383,13 @@ def build_trending_page_keyboard(songs: list[dict], page: int) -> tuple[str, Inl
     page_songs = songs[start_idx:end_idx]
 
     lines = [
-        f"🇮🇳 **YouTube India — Top Music Trending**",
+        "🇮🇳 **YouTube India — Trending Songs**",
         f"📄 **Page {page} of {total_pages}** • *10 Songs per Page*\n",
     ]
     keyboard = []
 
     for idx, song in enumerate(page_songs, start=start_idx + 1):
-        lines.append(f"`{idx:02d}.` **{song['title']}** — *{song['channel']}* (`{song['duration_str']}`)")
+        lines.append(f"`{idx:02d}.` **{song['title']}** — *{song['singer']}* (`{song['duration_str']}`)")
         keyboard.append([
             InlineKeyboardButton(
                 text=format_song_button(song),
@@ -341,10 +399,10 @@ def build_trending_page_keyboard(songs: list[dict], page: int) -> tuple[str, Inl
 
     nav_row = []
     if page > 1:
-        nav_row.append(InlineKeyboardButton("◀️ Prev Page", callback_data=f"trend|{page - 1}"))
-    nav_row.append(InlineKeyboardButton(f"📃 {page}/{total_pages}", callback_data="noop"))
+        nav_row.append(InlineKeyboardButton("◀️ Prev", callback_data=f"trend|{page - 1}"))
+    nav_row.append(InlineKeyboardButton(f"Page {page}/{total_pages}", callback_data="noop"))
     if page < total_pages:
-        nav_row.append(InlineKeyboardButton("Next Page ▶️", callback_data=f"trend|{page + 1}"))
+        nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"trend|{page + 1}"))
 
     keyboard.append(nav_row)
     return "\n".join(lines), InlineKeyboardMarkup(keyboard)
@@ -389,29 +447,29 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     welcome_msg = (
         f"✨ **Namaste, {first_name}!** ✨\n"
-        f"🎧 **Welcome to Studio 320 Music Bot**\n"
+        f"🎧 **Welcome to i'm Music Bot**\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎶 **Kya Kar Sakta Hai Ye Bot:**\n"
-        f"• 🔎 **Smart Song Search**: Spelling galat ho toh bhi auto-fix karke songs dhoondhta hai\n"
-        f"• 🏷️ **Music Label Only**: Verified music labels & official tracks ko priority\n"
-        f"• ⏱️ **Max 30 Min Limit**: Sirf songs (30 min tak) — movies & long videos blocked\n"
-        f"• 💎 **320kbps HQ MP3**: Crystal-clear audio-only MP3 direct aapke chat mein\n"
-        f"• 🔥 **India Trending**: `/trending` se India ke trending songs page-by-page dekhein\n"
+        f"🎶 **Features:**\n"
+        f"• 🔎 **Smart Search**: Spelling galat ho toh bhi auto-fix karke songs dhoondhta hai\n"
+        f"• 🏷️ **Music Label Only**: Verified music labels & official tracks allowed\n"
+        f"• ⏱️ **Max 30 Min Limit**: Sirf songs — movies, shorts & long videos blocked\n"
+        f"• 💎 **320kbps HQ MP3**: Fast & high-quality audio direct chat mein\n"
+        f"• 🔥 **India Trending**: `/trending` se India ke trending songs dekhein (10/page)\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"✍️ *Bas kisi song ka naam type karke send karein!*"
+        f"✍️ *Kisi bhi song ka naam likh kar send karein!*"
     )
     await update.message.reply_text(welcome_msg, parse_mode="Markdown")
 
 
 async def trending_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    status = await update.message.reply_text("🔥 Fetching YouTube India Trending Music...")
+    status = await update.message.reply_text("🔥 Loading India trending songs...")
     songs = await fetch_india_music_trending()
 
     if not songs:
-        await status.edit_text("❌ Trending music list abhi load nahi ho paayi. Thodi der baad try karein.")
+        await status.edit_text("❌ Trending songs abhi load nahi ho paaye. Thodi der baad try karein.")
         return
 
-    text, markup = build_trending_page_keyboard(songs, page=1)
+    text, markup = build_trending_page(songs, page=1)
     await status.delete()
     await update.message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
 
@@ -424,13 +482,13 @@ async def handle_song_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not raw_query:
         return
 
-    status_msg = await update.message.reply_text("🎧 Searching verified music tracks...")
+    status_msg = await update.message.reply_text("🎧 Searching songs...")
     results, matched_query = await search_songs(raw_query)
 
     if not results:
         await status_msg.edit_text(
             "⚠️ Koi valid music-label song (≤ 30 min) nahi mila.\n"
-            "Kripya song ka naam aur artist likh kar try karein."
+            "Kripya song ka naam likh kar dobara try karein."
         )
         return
 
@@ -444,7 +502,7 @@ async def handle_song_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
         note = f"\n✅ *Auto-corrected:* `{matched_query}`"
 
     header = (
-        f"🎶 **Search Results:** `{raw_query}`{note}\n"
+        f"🎶 **Results for:** `{raw_query}`{note}\n"
         f"🏷️ *Music Label Songs • Max 30 Min*"
     )
 
@@ -467,7 +525,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
 
-    # Pagination for /trending
     if data.startswith("trend|"):
         await query.answer()
         target_page = int(data.split("|", 1)[1])
@@ -475,16 +532,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not songs:
             await query.message.reply_text("❌ Trending list expired. Send `/trending` again.", parse_mode="Markdown")
             return
-        text, markup = build_trending_page_keyboard(songs, page=target_page)
+        text, markup = build_trending_page(songs, page=target_page)
         await query.edit_message_text(text=text, reply_markup=markup, parse_mode="Markdown")
         return
 
-    # Download 320kbps MP3
     if not data.startswith("dl|"):
         await query.answer()
         return
 
-    await query.answer("⏳ Preparing 320kbps MP3...")
+    await query.answer("⚡ Fetching 320kbps MP3...")
     video_id = data.split("|", 1)[1]
     meta = VIDEO_CACHE.get(video_id)
 
@@ -492,9 +548,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("⚠️ Session expired. Kripya song dobara search karein.")
         return
 
-    # Enforce 30-minute max & Music Label rule before conversion
-    if meta["duration_sec"] > MAX_DURATION_SECONDS or is_movie_or_blocked(
-        meta["title"], meta["channel"], meta["duration_sec"]
+    if meta["duration_sec"] > MAX_DURATION_SECONDS or not is_actual_song(
+        meta["title"], meta["channel"], meta["duration_sec"], strict_song_length=False
     ):
         await query.message.reply_text("⛔ Conversion blocked: Sirf 30 min tak ke songs allowed hain.")
         return
@@ -508,7 +563,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     yt_link = f"https://youtu.be/{video_id}"
     status_msg = await query.message.reply_text(
-        f"⚡ **Processing 320kbps MP3**\n🎵 *{meta['title']}*",
+        f"⏳ **Preparing 320kbps MP3**\n🎵 *{meta['title']}*",
         parse_mode="Markdown",
     )
 
@@ -516,66 +571,68 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     thumb_path = None
 
     try:
-        timeout = aiohttp.ClientTimeout(total=120)
-        async with aiohttp.ClientSession(headers=HEADERS, timeout=timeout) as session:
-            # 1. Fetch formats from Worker API
-            async with session.get(f"{WORKER_API}{yt_link}") as resp:
-                if resp.status != 200:
-                    await status_msg.edit_text(f"❌ Worker API Error (HTTP {resp.status}).")
-                    return
-                api_json = await resp.json(content_type=None)
+        session = await get_http_session()
 
-            dl_url = extract_320kbps_url(api_json)
-            if not dl_url:
-                await status_msg.edit_text("❌ Is track ke liye 320kbps audio-only link nahi mila.")
+        # 1. Fetch formats from Worker API
+        async with session.get(f"{WORKER_API}{yt_link}", timeout=45) as resp:
+            if resp.status != 200:
+                await status_msg.edit_text(f"❌ Worker API Error (HTTP {resp.status}).")
                 return
+            api_json = await resp.json(content_type=None)
 
-            await status_msg.edit_text(
-                f"⬇️ **Downloading 320kbps Audio...**\n🎵 *{meta['title']}*",
-                parse_mode="Markdown",
-            )
-
-            # 2. Download MP3 file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_mp3:
-                mp3_path = tmp_mp3.name
-
-            async with session.get(dl_url, allow_redirects=True) as audio_resp:
-                if audio_resp.status != 200:
-                    await status_msg.edit_text(f"❌ Audio download failed (HTTP {audio_resp.status}).")
-                    return
-
-                if "text/html" in audio_resp.headers.get("Content-Type", "").lower():
-                    await status_msg.edit_text("❌ Invalid audio stream received.")
-                    return
-
-                with open(mp3_path, "wb") as f:
-                    async for chunk in audio_resp.content.iter_chunked(65536):
-                        if chunk:
-                            f.write(chunk)
-
-            if os.path.getsize(mp3_path) < 10240:
-                await status_msg.edit_text("❌ Downloaded MP3 file empty/corrupt hai.")
-                return
-
-            # 3. Download thumbnail
-            try:
-                async with session.get(meta["thumb_url"]) as t_resp:
-                    if t_resp.status == 200:
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp_thumb:
-                            thumb_path = tmp_thumb.name
-                            tmp_thumb.write(await t_resp.read())
-            except Exception:
-                thumb_path = None
+        dl_url = extract_320kbps_url(api_json)
+        if not dl_url:
+            await status_msg.edit_text("❌ Is song ke liye 320kbps audio-only link available nahi hai.")
+            return
 
         await status_msg.edit_text(
-            f"📤 **Uploading to Telegram...**\n🎵 *{meta['title']}*",
+            f"⬇️ **Downloading 320kbps MP3...**\n🎵 *{meta['title']}*",
             parse_mode="Markdown",
         )
 
+        # 2. Download MP3 stream quickly in 128KB chunks
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_mp3:
+            mp3_path = tmp_mp3.name
+
+        async with session.get(dl_url, allow_redirects=True, timeout=90) as audio_resp:
+            if audio_resp.status != 200:
+                await status_msg.edit_text(f"❌ Download failed (HTTP {audio_resp.status}).")
+                return
+
+            if "text/html" in audio_resp.headers.get("Content-Type", "").lower():
+                await status_msg.edit_text("❌ Invalid audio stream received.")
+                return
+
+            with open(mp3_path, "wb") as f:
+                async for chunk in audio_resp.content.iter_chunked(131072):
+                    if chunk:
+                        f.write(chunk)
+
+        if os.path.getsize(mp3_path) < 10240:
+            await status_msg.edit_text("❌ Downloaded MP3 file empty/corrupt hai.")
+            return
+
+        # 3. Download thumbnail
+        try:
+            async with session.get(meta["thumb_url"], timeout=10) as t_resp:
+                if t_resp.status == 200:
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp_thumb:
+                        thumb_path = tmp_thumb.name
+                        tmp_thumb.write(await t_resp.read())
+        except Exception:
+            thumb_path = None
+
+        # Build exact requested caption
+        bot_username = (context.bot.username or "").lstrip("@")
+        bot_link = f"https://t.me/{bot_username}" if bot_username else "https://t.me"
+
+        safe_title = meta["title"].replace("[", "").replace("]", "")
+        safe_singer = meta["singer"].replace("[", "").replace("]", "")
+
         caption = (
-            f"🎵 **{meta['title']}**\n"
-            f"🏷️ **Label:** {meta['channel']}\n"
-            f"⏱️ **Duration:** `{meta['duration_str']}` • **Quality:** `320kbps`"
+            f"Title: {safe_title}\n"
+            f"Singer: {safe_singer}\n\n"
+            f"[i'm Music]({bot_link}) | [info]({yt_link})"
         )
 
         with open(mp3_path, "rb") as audio_file:
@@ -587,7 +644,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     caption=caption,
                     parse_mode="Markdown",
                     title=meta["title"],
-                    performer=meta["channel"],
+                    performer=meta["singer"],
                     duration=meta["duration_sec"] or None,
                     thumbnail=thumb_file,
                 )
@@ -622,7 +679,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_song_query))
     app.add_handler(CallbackQueryHandler(handle_callback))
 
-    logger.info("Studio 320 Music Bot is live...")
+    logger.info("i'm Music Bot is live...")
     app.run_polling(drop_pending_updates=True)
 
 
