@@ -1,5 +1,2 @@
-pyrogram
-tgcrypto
-requests
-google-api-python-client
-motor
+python-telegram-bot==21.10
+aiohttp==3.11.11
